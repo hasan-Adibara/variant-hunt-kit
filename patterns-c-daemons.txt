@@ -1,0 +1,46 @@
+# Userspace network daemon patterns (ripgrep) -- C/C++
+# Use: rg -f patterns-c-daemons.txt <source-tree>/
+# Hits are CANDIDATES. Triage every one through triage-checklist.md.
+
+# --- Unbounded receives into fixed buffers ---------------------------------
+recv\(|recvfrom\(|read\(|fread\(
+\[ *[0-9]{3,} *\]|MAX_.*LEN|BUF.*SIZE
+# the pair: a recv() into a named buffer whose size macro is larger than the
+# stack object -- classic. Check every (buffer, len) pair at every call site.
+
+# --- String functions without bounds --------------------------------------
+strcpy\(|strcat\(|sprintf\(|
+strncpy\(|snprintf\(        # also candidates: size argument from attacker data
+gets\(|scanf\(
+
+# --- Format strings reachable from the wire --------------------------------
+printf\((?!").*\)|syslog\(.*msg|log.*\(.*fmt
+# any printf-family call whose format argument is not a string LITERAL:
+# printf(buf), syslog(level, buf), vsnprintf(dst, n, msg_from_peer, ap)
+
+# --- Integer parsing before use --------------------------------------------
+atoi\(|strtol\(|htons\(|ntohs\(|ntohl\(|atoi
+# length fields parsed from headers then used in loops/allocs:
+len = |length = |size = 
+
+# --- Off-by-one temptations: <= with len, >= with 0 ------------------------
+<= *[a-z_]*len|>= *0
+# loop bounds derived from headers:
+for *\(.*len
+
+# --- Injection sinks reachable from config/protocol strings ----------------
+system\(|popen\(|execve\(|execvp\(|fork\(
+dlopen\(  
+# config reload paths that build shell commands from strings:
+snprintf.*%s.*sh|sh -c
+
+# --- Path handling in upload/export/config features ------------------------
+open\(.*O_CREAT|fopen\(.*w
+realpath\(|\.\./
+# TODO/fixme left in parsing code (honest reviewers leave markers):
+TODO|FIXME|XXX|HACK|works? *by *accident|not *safe|insecure
+
+# --- Auth-adjacent comparisons (timing / type confusion) -------------------
+strcmp\(.*(pass|secret|token|key)
+memcmp\(.*(pass|secret|token|key)
+# memcmp on auth secrets: not constant-time; also check length-first shortcuts

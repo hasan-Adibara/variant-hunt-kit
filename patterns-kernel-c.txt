@@ -1,0 +1,41 @@
+# Kernel C variant-hunt patterns (ripgrep)
+# Use: rg -f patterns-kernel-c.txt <source-tree>/fs/nfsd
+# Every pattern is annotated. A hit is a CANDIDATE, never a finding --
+# run each through triage-checklist.md.
+
+# --- Lane 1: sibling paths around the NFS2ROOT fix class -------------------
+# Slot / sequence / reply-cache arithmetic (the confirmed live class):
+nfsd4_(sequence|slot|sequence_status|preprocess_seqid)
+slotid|sessionid|seqid
+reply_cache|nfsd4_encode_reply|nfsd4_store_cache_entry
+# index arithmetic near slot arrays (look for missing bounds or reuse):
+\[slotid|\[seqid|\[idx
+
+# --- Memory copies where length comes from the wire ------------------------
+# xdr decoded lengths feeding copies -- check every one for clamping:
+memcpy\(|memmove\(|kmemdup\(|strncpy_from
+copy_from_user|copy_to_user
+xdr_inline_decode|xdr_reserve_space|svc_getnl|svcxdr_
+# length variables with names that betray wire origin:
+len|count|size|argc|namelen|pathlen
+
+# --- Integer arithmetic before allocation ----------------------------------
+# allocation sized by product/sum of wire values (overflow -> small alloc):
+kmalloc\(|kzalloc\(|kvzalloc\(|kvcalloc\(|krealloc\(|vmalloc\(
+\* *len|\+ *len|<< *[0-9]
+
+# --- Reference counting / lifetime (UAF class) -----------------------------
+refcount_(inc|dec|sub)_|atomic_(inc|dec)_
+put_(fh|session|client|slot)|nfsd4_put
+list_(del|add)_|rcu_(assign|dereference)
+
+# --- Locking gaps: shared structures touched without the expected lock -----
+spin_(un)?lock|mutex_(un)?lock
+# NOTE: grep for functions reading slot/session arrays and check the lock
+# is held on EVERY entry point, not just the main RPC path.
+
+# --- Legacy / deprecated entry points (usually least reviewed) --------------
+NFSPROC_|nfsd3_|nfsd_proc
+COMPOUND|READDIR|SECINFO
+# deprecated minor versions and odd transports still compile in:
+rdma|localio|backchannel

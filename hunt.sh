@@ -17,9 +17,13 @@ command -v rg >/dev/null || { echo "ripgrep required: https://github.com/BurntSu
 
 echo "== variant hunt sweep: $TREE (component: $COMP) =="
 
-sweep() { # $1=pattern file $2=label $3=extra rg args
-  rg -n --no-heading -S -f "$KIT/$1" $3 "$TREE" 2>/dev/null \
+sweep() { # $1=pattern file $2=label
+  # strip comment (#) and blank lines from the pattern file, use PCRE2
+  local tmp="$(mktemp)"
+  grep -v -e '^\s*#' -e '^\s*$' "$KIT/$1" > "$tmp"
+  rg -n --no-heading --pcre2 -S -f "$tmp" "$TREE" 2>/dev/null \
     | sed "s|^|[$2] |"
+  rm -f "$tmp"
 }
 
 {

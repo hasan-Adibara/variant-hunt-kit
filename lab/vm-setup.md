@@ -65,3 +65,59 @@ machine in raw XDR, then:
   unreachable live, but the wrap handler (forces sl_generation=0) can be
   probed via debugfs if you add a test-only knob; otherwise reason it
   through statically and skip.
+
+## 6. soft-RoCE + svcrdma concurrency runbook (campaign 3 / C3)
+
+The server-side RDMA harness needs an rxe link, not TCP. Same VM, extra
+modules and one config step:
+
+    # inside the lab VM (kernel needs CONFIG_RDMA_RXE, CONFIG_INFINIBAND,
+    # CONFIG_INFINIBAND_USER_MAD/ACCESS, CONFIG_SUNRPC_XPRT_RDMA both
+    # client and server side):
+    modprobe rdma_rxe
+    modprobe ib_uverbs
+    rdma link add rxe0 type rxe netdev eth0
+    # confirm:
+    rdma link show
+
+    # server side: enable RDMA transport for nfsd
+    rpc.nfsd --rdma 8    # or: echo rdma >/proc/fs/nfsd/portlist after setup
+    ss -r | grep 20048   # expect the RDMA listener
+
+    # client side (second VM or same VM loopback rxe):
+    rdma link add rxe0 type rxe netdev eth0
+    pip install pyverbs        # from rdma-core build, or distro python3-pyverbs
+
+    # smoke test before the harness:
+    rping -s -a 0.0.0.0 &      # server VM
+    rping -c -a <server-ip>    # client VM -- expect 10 pings, clean exit
+
+### Harness sequence
+
+    python3 svcrdma-concurrency-harness.py --selftest     # always first
+    python3 svcrdma-concurrency-harness.py --host <server-ip> \
+        --workers 4 --per-worker 64
+    python3 svcrdma-concurrency-harness.py --host <server-ip> \
+        --workers 8 --per-worker 128 --teardown
+
+While running, on the server VM:
+
+    watch dmesg -w          # KASAN / WARN / refcount_t underflow lines
+    cat /proc/fs/nfsd/clients  # watch for sessions refusing to die
+
+What each scenario is for (maps to REPORT-campaign3-svcrdma-server.md):
+
+- sequential_reads : rq_pages -> rc_pages transfer handoff, one ctxt at a
+  time. A refcount bug that needs only one consumer shows here.
+- parallel_reads   : multiple ctxts on sc_read_complete_q while recvfrom
+  drains and the send-release list clears XPT_DATA. The C3 hunt.
+- teardown_interleave : posted RDMA Reads racing transport close. If the
+  page-transfer path has a double-put window, close+complete interleaving
+  is where KASAN reports it.
+- budget_edges (offline) : validates my understanding of the boundary
+  arithmetic before any live run. If an "accepted edge" probe ever comes
+  back rejected, my model of the budget is wrong -- fix the model, not
+  the kernel.
+
+Triage rule unchanged: KASAN output goes through triage-checklist.md
+Q1-Q7 before anything is claimed.

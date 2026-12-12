@@ -61,16 +61,18 @@ class Rpc:
         self.s.settimeout(timeout)
     def call(self, prog, vers, proc, payload):
         self.xid += 1
+        cred_body = u32(0) + opaque("fuzz-host") + u32(0) + u32(0) + u32(0)
+        cred_len = u32(len(cred_body))
         # call: xid, msg_type=0, rpcvers=2, prog, vers, cred=AUTH_SYS none,
         # verf none, then proc args
         hdr = struct.pack(">IIIIIII", self.xid, 0, 2, prog, vers, proc,
-                          0) + u32(0) + u32(0) + u32(0)  # cred none, verf none
+                          1) + cred_len + cred_body + u32(0) + u32(0)  # AUTH_SYS cred, verf none
         pkt = hdr + payload
         rec = u32(0x80000000 | len(pkt)) + pkt  # record marking, last fragment
         self.s.sendall(rec)
         # read reply (single fragment is fine for nfsd replies we care about)
         try:
-            rl = u32(self.s.recv_exact(4) if hasattr(self.s, "recv_exact") else self._recv(4))
+            rl = struct.unpack(">I", self._recv(4))[0]
         except socket.timeout:
             return None  # our own timeout is a triage signal, not a crash
         rl &= 0x7FFFFFFF
@@ -110,7 +112,7 @@ def op_sequence(sessionid, seqid, slotid, highest, cachethis):
 def op_exchange_id(client_owner):
     verifier = bytes(random.randrange(256) for _ in range(NFS4_VERIFIER_SIZE))
     return u32(OP_EXCHANGE_ID) + raw_opaque(verifier) + opaque(client_owner) \
-         + u32(0) + u32(0)   # flags, spa_how=SP4_NONE
+         + u32(0) + u32(0) + u32(0)   # flags, spa_how=SP4_NONE, impl_id count=0
 
 def channel_attrs(maxreqs, maxops=16):
     return u32(0) + u32(1048576) + u32(1048576) + u32(1048576) \

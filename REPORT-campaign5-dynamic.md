@@ -85,14 +85,71 @@ client behavior and this is the known DoS economics of any
 connection-oriented stateful service, not a defect class. Recorded for
 completeness.
 
+## Campaign 3 dynamic: svcrdma under real RDMA concurrency
+
+The last static-only entry. This took a full lab session because none of
+it existed off the shelf:
+
+- soft-RoCE (rxe0 on ens3) + `echo "rdma 20048" > /proc/fs/nfsd/portlist`,
+  then an end-to-end sanity check: the kernel's own NFS-over-RDMA client
+  mounted `/export` and did write+read through svcrdma on loopback. The
+  listener is not just up, it is functionally correct.
+- pyverbs is not in the Ubuntu archive, and the VM's slirp network was too
+  flaky to build in place. Working recipe: chroot into the staging rootfs
+  on the host (host network), apt + clone rdma-core + cmake/make/make
+  install for the VM's python 3.12, then regenerate the image from the
+  staging dir. Two image-regeneration traps documented in the runbook:
+  staging had no /sbin/init (init was only ever fixed inside the image),
+  and a truncated `cp -a` from a killed build produces a boot loop with
+  "No init found".
+- The live driver in svcrdma-concurrency-harness.py is now real:
+  rdma_cm RC connections via rdma_create_ep, per-session send/recv/data
+  MRs (data MR registered REMOTE_READ so the server RDMA-reads from MY
+  memory), read-chunk requests with valid RPC call headers so the server
+  always answers, one reply drained per request so no CQ overflows, and
+  abrupt `rdma_destroy_ep` closes with reads still in flight for the
+  teardown scenario.
+
+Wire truths the first live session forced into the open (all fixed same
+session, all documented here so the next person does not re-derive them):
+
+1. This kernel's RDMA_ERROR is 4, not the RFC's 3 -- the kernel header
+   predates the RFC numbering. A rejected chunk list comes back as
+   (xid, 1, credit, 4, ERR_CHUNK=2). My first requests got exactly that
+   because I omitted the three chunk-list absence markers after the fixed
+   header; the server read the RPC xid as a read-chunk count.
+2. rdma_cm over rxe will not resolve 127.0.0.1 (ENODEV); use the VM's own
+   address on the rxe-backed netdev, and bring the netdev up first --
+   rxe0 stays state DOWN until its netdev has an address.
+3. A request with an unparseable RPC body gets silently dropped (no
+   reply), which wedges any worker blocking in get_recv_comp forever.
+   Valid RPC headers are what make fire-and-drain possible.
+
+Results:
+
+- 4 x 64 then 8 x 256 parallel read-chunk requests across concurrent
+  rdma_cm sessions -- 2304 requests, 2304 replies, all lists accepted
+  (the target state: multiple ctxts live on sc_read_complete_q while the
+  send-release path clears XPT_DATA underneath it).
+- teardown_interleave: 16 read-chunk messages fired and 4 abrupt closes
+  with RDMA reads still in flight. Client-side QP error completions
+  (status 10) are the expected artifact of destroying our own QPs; they
+  are not server-side events.
+- dmesg: zero KASAN reports, zero oops, zero list corruption.
+
+Campaign 3 candidate C3 (completion-time page-transfer race) is now
+eliminated DYNAMICALLY as well as statically. The remaining dynamic
+work is FAILSLAB global pressure for the campaign 1/2 residue.
+
 ## Net position
 
 - Campaign 1  (nfsd growth): eliminated STATICALLY and now DYNAMICALLY
   under injected allocation failure.
 - Campaign 2  (slot races): phases A+B ran interleaved destroy/recreate
   under injection; clean.
-- Campaign 3  (svcrdma): concurrency harness ready; needs soft-RoCE
-  setup, next lab session.
+- Campaign 3  (svcrdma): eliminated STATICALLY and now DYNAMICALLY --
+  2304 valid read-chunk requests across up to 8 concurrent rdma_cm
+  sessions plus abrupt-teardown interleaving, zero KASAN.
 - Campaign 4  (pNFS): static only; decode family clean.
 
 The dynamic phase so far has cost the hunt nothing but certainty. That

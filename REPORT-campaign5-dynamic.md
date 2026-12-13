@@ -141,12 +141,31 @@ Campaign 3 candidate C3 (completion-time page-transfer race) is now
 eliminated DYNAMICALLY as well as statically. The remaining dynamic
 work is FAILSLAB global pressure for the campaign 1/2 residue.
 
+## FAILSLAB global pressure: campaigns 1/2 residue
+
+- 10% probability turned out to be a self-DoS: the fuzzer's own client
+  dies with ENOBUFS on connect before exercising anything. Methodology
+  note for the runbook: global failslab probability has to leave enough
+  allocation headroom for TCP itself, or you measure your own harness
+  drowning, not the server.
+- 2% probability, 6-minute protocol-fuzz run across phases A+B+C: the
+  log shows 58 active FAULT_INJECTION events (allocations really were
+  failing during the run), dmesg archived to the VM: zero KASAN reports,
+  zero oops/BUG/WARNING in 5521 lines.
+- Post-run smoke fuzz (2 min, injection off): 0 distinct error classes.
+
+The injected-allocation-failure attack surface of the campaign 1/2
+candidates is now exercised both narrowly (fail_function on
+nfsd4_alloc_slot, run 2) and broadly (failslab global, run 4). Clean
+both ways.
+
 ## Net position
 
 - Campaign 1  (nfsd growth): eliminated STATICALLY and now DYNAMICALLY
-  under injected allocation failure.
+  twice -- narrow (fail_function on nfsd4_alloc_slot) and broad (failslab
+  global 2%, 58 live injection events, zero KASAN).
 - Campaign 2  (slot races): phases A+B ran interleaved destroy/recreate
-  under injection; clean.
+  under injection; clean. Residue re-covered by the failslab run.
 - Campaign 3  (svcrdma): eliminated STATICALLY and now DYNAMICALLY --
   2304 valid read-chunk requests across up to 8 concurrent rdma_cm
   sessions plus abrupt-teardown interleaving, zero KASAN.

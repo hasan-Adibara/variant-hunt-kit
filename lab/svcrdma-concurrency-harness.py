@@ -120,19 +120,29 @@ TEST_HANDLE = 0x00000042        # client-side MR handle (my own MR)
 TEST_OFFSET = 0x1000            # offset inside my own registered region
 
 
+def rpc_call_header(xid, prog=100003, vers=3, proc=0):
+    """Valid RPC CALL header (AUTH_SYS flavor, zero-length cred). A valid
+    header guarantees svcrdma answers -- even if only GARBAGE_ARGS -- so a
+    live worker can consume one reply per request and never wedge its CQ.
+    The kernel's RDMA_ERROR reply (4, ERR_CHUNK) also counts as a reply."""
+    return (u32(xid) + u32(0) + u32(2) + u32(prog) + u32(vers) + u32(proc) +
+            u32(1) + u32(0) + u32(0) + u32(0))
+
+
 def scenario_sequential_reads(count):
     """One worker, N back-to-back RPCs each with one position-0 read chunk.
     Stresses the rq_pages -> rc_pages transfer handoff, one at a time."""
     msgs = []
     for i in range(count):
         segs = [(0, TEST_HANDLE, MAXPAGE_PAYLOAD, TEST_OFFSET)]
-        body = b"\x00" * 64 + null_pad(64)
+        body = rpc_call_header(1000 + i)
         msgs.append(rdma_msg_header(1000 + i) + read_list(segs)
                     + write_list([]) + reply_chunk([]) + body)
     return msgs
 
 
-def scenario_parallel_reads(workers, per_worker):
+def scenario_parallel_reads(workers, per_worker, handle=TEST_HANDLE,
+                            offset=TEST_OFFSET):
     """The C3 hunt: W workers each streaming read-chunk RPCs so multiple
     ctxts sit on sc_read_complete_q simultaneously while recvfrom drains
     it and the send-release list clears XPT_DATA underneath it."""
@@ -140,22 +150,22 @@ def scenario_parallel_reads(workers, per_worker):
     xid = 5000
     for w in range(workers):
         for i in range(per_worker):
-            segs = [(0, TEST_HANDLE, MAXPAGE_PAYLOAD // 2, TEST_OFFSET + w * 4096)]
-            body = b"\x00" * 32 + null_pad(32)
+            segs = [(0, handle, MAXPAGE_PAYLOAD // 2, offset + w * 4096)]
+            body = rpc_call_header(xid)
             msgs.append((w, rdma_msg_header(xid) + read_list(segs)
                          + write_list([]) + reply_chunk([]) + body))
             xid += 1
     return msgs
 
 
-def scenario_teardown_interleave(count):
+def scenario_teardown_interleave(count, handle=TEST_HANDLE, offset=TEST_OFFSET):
     """Fire read-chunk RPCs then immediately close -- the race between
     posted RDMA Reads completing and xprt teardown draining the queues."""
     msgs = []
     for i in range(count):
-        segs = [(0, TEST_HANDLE, MAXPAGE_PAYLOAD, TEST_OFFSET),
-                (4, TEST_HANDLE, MAXPAGE_PAYLOAD, TEST_OFFSET + 8192)]
-        body = b"\x00" * 16 + null_pad(16)
+        segs = [(0, handle, MAXPAGE_PAYLOAD, offset),
+                (4, handle, MAXPAGE_PAYLOAD, offset + 8192)]
+        body = rpc_call_header(9000 + i)
         msgs.append((i, rdma_msg_header(9000 + i) + read_list(segs)
                      + write_list([]) + reply_chunk([]) + body))
     return msgs
@@ -214,6 +224,131 @@ def selftest():
 
 
 # ------------------------------------------------------------- live driver
+#
+# Wire truth learned from the first live loopback session (2026-12-13):
+#   - kernel svcrdma rejects a malformed chunk list with RDMA_ERROR(4)
+#     followed by ERR_CHUNK(2) -- the RFC's rdma_error=3 is NOT what this
+#     kernel sends; parse both when classifying replies.
+#   - rdma_cm resolves only real device addresses over rxe (loopback gives
+#     ENODEV); the VM's own IP on the rxe-backed netdev works.
+#   - get_send_comp/get_recv_comp block; every live exchange runs under a
+#     SIGALRM watchdog so a silent server can never wedge the harness.
+
+DATA_MR_SIZE = 65536
+RECV_MR_SIZE = 8192
+
+
+def _live_imports():
+    from pyverbs.cmid import CMID, AddrInfo
+    from pyverbs.librdmacm_enums import RDMA_PS_TCP
+    from pyverbs.qp import QPInitAttr, QPCap
+    from pyverbs.libibverbs_enums import (IBV_QPT_RC, IBV_ACCESS_LOCAL_WRITE,
+                                          IBV_ACCESS_REMOTE_READ)
+    from pyverbs.mr import MR
+    return (CMID, AddrInfo, RDMA_PS_TCP, QPInitAttr, QPCap, IBV_QPT_RC,
+            IBV_ACCESS_LOCAL_WRITE, IBV_ACCESS_REMOTE_READ, MR)
+
+
+class LiveSession(object):
+    """One rdma_cm RC connection with its own send/recv/data MRs."""
+
+    def __init__(self, host, port, mods):
+        (self.CMID, self.AddrInfo, self.RDMA_PS_TCP, self.QPInitAttr,
+         self.QPCap, self.IBV_QPT_RC, self.IBV_ACCESS_LOCAL_WRITE,
+         self.IBV_ACCESS_REMOTE_READ, self.MR) = mods
+        ai = self.AddrInfo(None, host, dst_service=str(port),
+                           port_space=self.RDMA_PS_TCP)
+        qia = self.QPInitAttr(qp_type=self.IBV_QPT_RC,
+                              cap=self.QPCap(max_send_wr=64, max_recv_wr=16,
+                                             max_send_sge=4, max_recv_sge=1),
+                              sq_sig_all=1)
+        self.cid = self.CMID(creator=ai, qp_init_attr=qia)
+        self.cid.connect()
+        self.send_mr = self.MR(self.cid, RECV_MR_SIZE,
+                               self.IBV_ACCESS_LOCAL_WRITE)
+        self.recv_mr = self.MR(self.cid, RECV_MR_SIZE,
+                               self.IBV_ACCESS_LOCAL_WRITE)
+        # the region the server RDMA-READs from during read-chunk scenarios
+        self.data_mr = self.MR(self.cid.pd, DATA_MR_SIZE,
+                               self.IBV_ACCESS_LOCAL_WRITE |
+                               self.IBV_ACCESS_REMOTE_READ)
+        self.data_mr.write(b"LAB" * 4096, 12288, 0)
+
+    def fire(self, msg):
+        """Post recv + send WITHOUT waiting for a reply. The C3 hunt is
+        about completion-time state on the SERVER (read chunks landing on
+        sc_read_complete_q while the send-release list clears XPT_DATA);
+        replies are irrelevant to that and get_recv_comp would block a
+        worker forever on a dropped request."""
+        self.cid.post_recv(self.recv_mr, RECV_MR_SIZE)
+        self.send_mr.write(msg, len(msg), 0)
+        self.cid.post_send(self.send_mr, length=len(msg))
+
+    def exchange(self, msg, timeout_s=5, use_alarm=True):
+        """Post recv + send; return (reply_bytes, None) or (None, reason).
+        use_alarm must be False off the main thread: signal.alarm is
+        process-global and only usable from the main thread."""
+        import signal
+        self.cid.post_recv(self.recv_mr, RECV_MR_SIZE)
+        self.send_mr.write(msg, len(msg), 0)
+        self.cid.post_send(self.send_mr, length=len(msg))
+        if use_alarm:
+            old = signal.signal(signal.SIGALRM, lambda *a: (
+                (_ for _ in ()).throw(TimeoutError("reply timeout"))))
+            signal.alarm(timeout_s)
+            try:
+                self.cid.get_send_comp()
+                wc = self.cid.get_recv_comp()
+                rep = bytes(self.recv_mr.read(wc.byte_len, 0))
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old)
+        else:
+            self.cid.get_send_comp()
+            wc = self.cid.get_recv_comp()
+            rep = bytes(self.recv_mr.read(wc.byte_len, 0))
+        if len(rep) >= 16 and rep[12:16] in (b"\x00\x00\x00\x03",
+                                             b"\x00\x00\x00\x04"):
+            return rep, "RDMA_ERROR reply"
+        return rep, None
+
+    def close(self):
+        for obj in (self.data_mr, self.send_mr, self.recv_mr, self.cid):
+            try:
+                obj.close()
+            except Exception:
+                pass
+
+
+def _worker(host, port, mods, wid, msgs, results):
+    import traceback
+    print("  worker {}: start, {} msgs".format(wid, len(msgs)))
+    sys.stdout.flush()
+    try:
+        s = LiveSession(host, port, mods)
+    except Exception as e:
+        results[wid] = ("connect-fail: {}".format(e), 0, 0, 0)
+        return
+    sent = replied = 0
+    try:
+        for msg in msgs:
+            try:
+                s.fire(msg)
+                sent += 1
+                # drain the matching reply so the CQ never overflows; a
+                # worker that wedges here is itself a triage signal and the
+                # 120s join cap reports it as NO RESULT
+                s.cid.get_send_comp()
+                s.cid.get_recv_comp()
+                replied += 1
+            except Exception as e:
+                traceback.print_exc()
+                results[wid] = ("fire-fail: {}".format(e), sent, replied, 0)
+                return
+    finally:
+        s.close()
+    results[wid] = ("ok", sent, replied, 0)
+
 
 def live_run(host, port, workers, per_worker, teardown):
     """Live mode needs pyverbs (rdma-core) and a soft-RoCE peer. The RDMA
@@ -222,19 +357,77 @@ def live_run(host, port, workers, per_worker, teardown):
     posted here is MY OWN registered region -- the harness never touches
     server memory; the server reads from the buffers I registered."""
     try:
-        from pyverbs.cm_enums import RDMA_PS_TCP
-        from pyverbs.cmid import CMID, AddrInfo
+        mods = _live_imports()
     except ImportError:
         print("live mode requires pyverbs (rdma-core bindings); "
               "see lab/vm-setup.md for the soft-RoCE recipe")
         return 1
     print("live driver: host={} port={} workers={} per_worker={} teardown={}"
           .format(host, port, workers, per_worker, teardown))
-    print("wire builders validated offline; RDMA connect is your lab's job")
-    # The per-scenario drivers live in vm-setup.md as shell steps because the
-    # connection lifecycle (rdma_resolve_addr -> route -> connect -> qp
-    # transition) is environment-specific and I keep it out of version
-    # control on purpose: the lab is disposable, the scenarios are not.
+
+    # rkey/vaddr substitution: the builders' TEST_HANDLE/TEST_OFFSET become
+    # the real attributes of a probe connection's data MR.
+    probe = LiveSession(host, port, mods)
+    rkey = probe.data_mr.rkey
+    vaddr = probe.data_mr.buf
+    print("probe session up: qpn={} rkey=0x{:x} vaddr=0x{:x}"
+          .format(probe.cid.qpn, rkey, vaddr))
+    probe.close()
+
+    plan = []
+    for w, msg in scenario_parallel_reads(workers, per_worker,
+                                          handle=rkey, offset=vaddr):
+        plan.append((w, msg))
+
+    results = {}
+    threads = []
+    for wid in range(workers):
+        wmsgs = [m for (w, m) in plan if w == wid]
+        t = threading.Thread(target=_worker,
+                             args=(host, port, mods, wid, wmsgs, results),
+                             daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(120)
+    alive = [t for t in threads if t.is_alive()]
+
+    total_ok = 0
+    for wid in range(workers):
+        entry = results.get(wid)
+        if entry is None:
+            print("  worker {}: NO RESULT{}".format(
+                wid, " (thread still alive)" if wid < len(alive) else ""))
+            continue
+        status, sent, replied, _t = entry
+        total_ok += sent
+        if status != "ok":
+            print("  worker {}: {}".format(wid, status))
+        else:
+            print("  worker {}: sent={} replied={}".format(wid, sent, replied))
+    print("parallel_reads: {} read-chunk requests fired across {} workers"
+          .format(total_ok, workers))
+
+    if teardown:
+        td = scenario_teardown_interleave(16, handle=rkey, offset=vaddr)
+        ok = 0
+        for i in range(4):
+            try:
+                s = LiveSession(host, port, mods)
+                for _, msg in td[i * 4:(i + 1) * 4]:
+                    try:
+                        s.cid.post_recv(s.recv_mr, RECV_MR_SIZE)
+                        s.send_mr.write(msg, len(msg), 0)
+                        s.cid.post_send(s.send_mr, length=len(msg))
+                        ok += 1
+                    except Exception:
+                        pass
+                s.close()   # destroy with RDMA Reads possibly in flight
+            except Exception as e:
+                print("  teardown iter {}: {}".format(i, e))
+        print("teardown_interleave: {} msgs fired, 4 abrupt closes".format(ok))
+
+    print("next step: check dmesg for KASAN reports; triage via Q1-Q7")
     return 0
 
 

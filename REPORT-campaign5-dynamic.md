@@ -159,6 +159,26 @@ candidates is now exercised both narrowly (fail_function on
 nfsd4_alloc_slot, run 2) and broadly (failslab global, run 4). Clean
 both ways.
 
+## Combined soak: both transports under one allocator under pressure
+
+The untested combination was all three pressures at once, so the last
+run applied them simultaneously: failslab 2% active, the NFSv4/TCP
+fuzzer running its 12-minute phase A+B+C pass, and the RDMA read-chunk
+harness hammering the same nfsd instance while the fuzzer was mid-run.
+
+Result: zero KASAN reports, zero oops/BUG/WARNING across the archived
+dmesg (5473 lines, 57 live injection events).
+
+What DID degrade, and honestly: the RDMA connect path. Under peak
+combined load, rdma_cm connections to the svcrdma listener were refused
+or timed out (backlog saturation and, in one worker, ENOMEM in the
+connect path itself). This is the server shedding load under pressure
+-- exactly what you want a stateful service to do. It is load-shedding
+behavior, not corruption: no state after the storm was inconsistent,
+and connections succeed again immediately once the burst passes.
+Recorded as observed behavior with the failure mode named, not as a
+finding it is not.
+
 ## Net position
 
 - Campaign 1  (nfsd growth): eliminated STATICALLY and now DYNAMICALLY

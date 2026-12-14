@@ -1,0 +1,15 @@
+Three campaigns this week against the ASP.NET Core stack, and one of them found something real.
+
+The target was the November 2026 performance campaign in Data Protection — twenty-plus commits rewriting the allocation behavior of the authenticated encryption core: the AES-GCM encryptor, the additional-authenticated-data template, the time-limited protector. Four hundred of the most security-sensitive lines in the repository, refactored for speed. When someone rewrites allocation behavior inside an encryptor, the question is never "is it faster" but "what lifetime contract quietly changed."
+
+The answer: one had. The refactor introduced a payload-length check that treated a zero-length output as invalid — which meant that for about a month, on the CNG AES-GCM path, protecting an empty payload succeeded and decrypting it back threw a CryptographicException. Any application round-tripping empty data through that encryptor had a broken round trip. Upstream fixed it on December 4. My part was the completeness audit: the stricter check still stands in the CBC encryptors, and that is correct, not an oversight — CBC ciphertext is always at least one block, so zero-length output is unreachable for valid payloads. The two checks look inconsistent; each is right for its cipher.
+
+Everything else in the three campaigns closed cleanly, each with its mechanism named. The RFC 9112 Content-Length plus Transfer-Encoding fix now forces connection close, and the chunked detection handles the trailing-comma list cases the RFC permits. The request-delegation path in HTTP.SYS cannot double-respond and cannot have its delegated request killed by source-side cleanup — the request id is invalidated at delegation time. The lazy AAD template is genuinely thread-safe, CAS-guarded with no mutation of cached state.
+
+Three notes went into the report as hardening findings. The IIS module's Windows-auth forwarding duplicates a token handle into the backend process per request, and a specific config mismatch (forward enabled in IIS, consumption disabled in the app) leaves every duplicated handle unclosed — a slow kernel leak that deserves a config-validation warning. The response chunked hardening still passes through a non-final-chunked Transfer-Encoding, unreachable today only because Kestrel forbids apps from setting that header. And the lazy AAD validation now checks only the newest purpose eagerly — true for chains built one CreateProtector at a time, but a purposes-array call defers invalid-UTF8 detection to first use. None of the three is a vulnerability. All three are the kind of thing that becomes one in three years if nobody writes it down.
+
+That is the twelfth campaign. Two stacks, one method: rank the newest code, read the fixes as candidates for incomplete fixes, and end every trace at a named mechanism. The full reports — per-candidate elimination reasoning for all twelve — are in the repository on my GitHub profile: variant-hunt-kit.
+
+If you are hiring senior offensive security in the EU: the first report I read this week was the perf changelog. That is the habit you are hiring.
+
+Hasan Adibara

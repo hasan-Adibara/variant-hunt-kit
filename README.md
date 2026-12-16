@@ -1,12 +1,11 @@
-# Variant Hunt Kit -- churn-based vulnerability hunting, with the campaign record attached
+# Variant Hunt Kit
 
-**Author:** Hasan Adibara -- Pentest Team Lead, Red Team & Web/Network Penetration Testing
-**LinkedIn:** https://www.linkedin.com/in/hasan-adib-ara/
+By Hasan Adibara ([LinkedIn](https://www.linkedin.com/in/hasan-adib-ara/)).
 
-This repository is two things: a repeatable method for finding new vulnerabilities
-in source code, and the working record of using it -- twelve campaign reports
-across two stacks, every candidate traced to a named mechanism, every negative
-result defended.
+This is both a method and a record. The method is how I hunt for vulnerabilities
+in source code; the record is twelve campaigns I've run with it against two
+stacks, written up as they happened -- including the campaigns that found
+nothing, because the dead ends are half of what makes the method honest.
 
 ## The campaign record
 
@@ -25,10 +24,11 @@ result defended.
 | [A3](REPORT-aspnet-iis-campaign2-4.md) | HttpSys internals: delegation, strict hardening | Churn analysis | Delegation lifecycle closed; no cancel-kill, no double-response |
 | [A4](REPORT-aspnet-iis-campaign2-4.md) | Data Protection crypto core (Nov 2026 perf campaign) | Churn analysis | **Real bug confirmed and audited**: empty-payload AES-GCM decrypt failure, month-long window, fixed upstream Dec 4; lazy-AAD validation gap documented |
 
-Net across twelve campaigns: 25+ candidates traced, every elimination tied to the
-specific mechanism that keeps the code safe, one confirmed real bug (fixed
-upstream, audit included), four upstream-worthy hardening notes, and one honest
-zero under dynamic instrumentation at peak load.
+Where that landed over twelve campaigns: one real bug (an AES-GCM decrypt
+regression in .NET's Data Protection -- found independently, fixed upstream,
+and I audited the fix afterwards), four hardening notes worth sending upstream,
+and a lot of eliminations with their reasons attached. That ratio is normal,
+and anyone selling you better odds is selling something.
 
 ## Why churn analysis
 
@@ -110,11 +110,8 @@ candidate; everything else is noise.
 - `lab/` -- harnesses and the KASAN VM evidence workflow
 - `posts/` -- the write-ups published on LinkedIn as the campaigns ran
 
-## Author
+---
 
-**Hasan Adibara** -- Pentest Team Lead (MTN Irancell), Red Team Operations,
-Web & Network Penetration Testing. PTES / OWASP / MITRE ATT&CK. Open to senior
-offensive security roles in Europe (Belgium / Norway / EU).
-
-- LinkedIn: https://www.linkedin.com/in/hasan-adib-ara/
-- GitHub: https://github.com/hasan-Adibara
+I'm open to senior offensive security roles anywhere -- remote, hybrid, or
+relocation. LinkedIn is the fastest way to reach me:
+https://www.linkedin.com/in/hasan-adib-ara/
